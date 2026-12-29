@@ -8,13 +8,12 @@ Autor: Student Project
 Version: 1.0.0
 """
 
-import re
 import hashlib
-import uuid
-from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Tuple, Callable
-from enum import Enum
 import json
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional
 
 
 class PIIType(Enum):
@@ -35,48 +34,53 @@ class PIIType(Enum):
 @dataclass
 class PIIMatch:
     """Repräsentiert einen gefundenen PII-Eintrag"""
-    text: str
+    text: str = field(repr=False)
     pii_type: PIIType
     start: int
     end: int
     confidence: float
     method: str  # "regex" oder "ner"
     placeholder: str = ""
-    original_hash: str = ""
+    original_hash: str = field(default="", repr=False)
 
-    def to_dict(self) -> dict:
-        return {
-            "text": self.text,
+    def to_dict(self, *, include_sensitive: bool = False) -> dict:
+        data = {
             "pii_type": self.pii_type.value,
             "start": self.start,
             "end": self.end,
             "confidence": self.confidence,
             "method": self.method,
             "placeholder": self.placeholder,
-            "original_hash": self.original_hash
         }
+        if include_sensitive:
+            data.update(text=self.text, original_hash=self.original_hash)
+        return data
 
 
 @dataclass
 class RedactionResult:
     """Ergebnis einer Redaktion"""
-    original_text: str
+    original_text: str = field(repr=False)
     redacted_text: str
     matches: List[PIIMatch]
-    mapping: Dict[str, str]  # placeholder -> original (verschlüsselt)
+    mapping: Dict[str, str] = field(repr=False)  # Hash oder Klartext, je nach Konfiguration
 
-    def to_dict(self) -> dict:
-        return {
-            "original_text": self.original_text,
+    def to_dict(self, *, include_sensitive: bool = False) -> dict:
+        """Standardmäßig nur maskierten Text und Metadaten erkannter Treffer ausgeben."""
+        data = {
             "redacted_text": self.redacted_text,
-            "matches": [m.to_dict() for m in self.matches],
-            "mapping": self.mapping,
+            "matches": [m.to_dict(include_sensitive=include_sensitive) for m in self.matches],
             "pii_count": len(self.matches),
-            "pii_types_found": list(set(m.pii_type.value for m in self.matches))
+            "pii_types_found": sorted({m.pii_type.value for m in self.matches}),
         }
+        if include_sensitive:
+            data.update(original_text=self.original_text, mapping=self.mapping.copy())
+        return data
 
-    def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
+    def to_json(self, indent: int = 2, *, include_sensitive: bool = False) -> str:
+        return json.dumps(
+            self.to_dict(include_sensitive=include_sensitive), indent=indent, ensure_ascii=False
+        )
 
 
 class PIIRedactor:
@@ -106,13 +110,13 @@ class PIIRedactor:
             # Optionales + am Anfang
             # Optionale Ländervorwahl (49)
             # Verschiedene Trennzeichen erlaubt: Leerzeichen, Bindestrich, Slash
-            "pattern": r'\b(?:\+?49[-.\s]?)?(?:\(?\d{2,5}\)?[-.\s]?)?\d{3,}[-.\s]?\d{2,}\b',
+            "pattern": r'(?<!\w)(?:\+?49[-. ]?)?(?:\(?\d{2,5}\)?[-./ ]?)?\d{3,}[-. ]?\d{2,}\b',
             "confidence": 0.85
         },
         PIIType.IBAN: {
-            # IBAN: 2 Buchstaben Ländercode + 2 Prüfziffern + bis zu 30 alphanumerische Zeichen
+            # Numerische IBAN-Formate, einschließlich der abgesetzten letzten DE-Gruppe
             # Erlaubt Leerzeichen zwischen 4er-Gruppen
-            "pattern": r'\b[A-Z]{2}\d{2}(?:\s?\d{4}){4,7}\d{0,2}\b',
+            "pattern": r'\b[A-Z]{2}\d{2}(?:[ ]?\d{4}){4,7}(?:[ ]?\d{2})?\b',
             "confidence": 0.95
         },
         PIIType.CREDIT_CARD: {
@@ -164,7 +168,7 @@ class PIIRedactor:
             ner_model: spaCy-Modell für NER
             custom_patterns: Zusätzliche/überschreibende Regex-Patterns
             placeholder_format: Format für Platzhalter, z.B. "[EMAIL_1]"
-            hash_originals: Ob Originale gehasht gespeichert werden sollen
+            hash_originals: Hash statt Klartext im Mapping. Treffer enthalten weiter Klartext.
         """
         self.use_ner = use_ner
         self.ner_model_name = ner_model
@@ -276,18 +280,26 @@ class PIIRedactor:
 
         return matches
 
-    def detect(self, text: str, method: str = "hybrid") -> List[PIIMatch]:
+    def detect(
+        self, text: str, method: str = "hybrid", pii_types: Optional[List[PIIType]] = None
+    ) -> List[PIIMatch]:
         """
         Erkennt PII mit der gewählten Methode.
 
         Args:
             text: Zu analysierender Text
             method: "regex", "ner", oder "hybrid"
+            pii_types: Optionaler Filter vor dem Zusammenführen von Treffern
 
         Returns:
             Liste von PIIMatch-Objekten (dedupliziert)
         """
         matches = []
+
+        if method not in {"regex", "ner", "hybrid"}:
+            raise ValueError(f"Unbekannte Erkennungsmethode: {method}")
+        if method == "ner" and not self.use_ner:
+            raise ValueError("Für die Methode ner muss use_ner=True gesetzt sein.")
 
         if method in ["regex", "hybrid"]:
             matches.extend(self.detect_regex(text))
@@ -295,34 +307,30 @@ class PIIRedactor:
         if method in ["ner", "hybrid"] and self.use_ner:
             matches.extend(self.detect_ner(text))
 
-        # Deduplizierung: Überlappende Matches zusammenführen
-        matches = self._deduplicate_matches(matches)
-
-        # Nach Position sortieren
-        matches.sort(key=lambda x: x.start)
-
-        return matches
+        if pii_types is not None:
+            matches = [m for m in matches if m.pii_type in pii_types]
+        return self._deduplicate_matches(matches)
 
     def _deduplicate_matches(self, matches: List[PIIMatch]) -> List[PIIMatch]:
-        """Entfernt überlappende Matches, behält den mit höherer Confidence"""
-        if not matches:
-            return []
-
-        # Nach Start-Position und Confidence sortieren
-        sorted_matches = sorted(matches, key=lambda x: (x.start, -x.confidence))
-
-        deduplicated = [sorted_matches[0]]
-
-        for match in sorted_matches[1:]:
-            last = deduplicated[-1]
-            # Wenn keine Überlappung, hinzufügen
-            if match.start >= last.end:
-                deduplicated.append(match)
-            # Bei Überlappung: nur hinzufügen wenn höhere Confidence
-            elif match.confidence > last.confidence:
-                deduplicated[-1] = match
-
-        return deduplicated
+        """Vollständige Treffer vor Teiltreffern bevorzugen, etwa IBAN vor Telefon."""
+        # Bei gleicher Länge dürfen generische Telefonnummern spezifischere
+        # Treffer wie Kartennummern nicht verdrängen.
+        ordered = sorted(
+            matches,
+            key=lambda m: (m.start, -m.end, m.pii_type == PIIType.PHONE, -m.confidence),
+        )
+        selected = []
+        for match in ordered:
+            if not selected or match.start >= selected[-1].end:
+                selected.append(match)
+            elif match.end > selected[-1].end:
+                # Sich kreuzende Treffer vollständig abdecken. Der gemeinsame
+                # Wert unterliegt als Custom-Typ der restriktiven Zugriffsstufe.
+                previous = selected[-1]
+                previous.text += match.text[previous.end - match.start:]
+                previous.end = match.end
+                previous.pii_type = PIIType.CUSTOM
+        return selected
 
     def redact(
         self,
@@ -341,11 +349,7 @@ class PIIRedactor:
         Returns:
             RedactionResult mit maskiertem Text und Mapping
         """
-        matches = self.detect(text, method)
-
-        # Optional: Nur bestimmte Typen filtern
-        if pii_types:
-            matches = [m for m in matches if m.pii_type in pii_types]
+        matches = self.detect(text, method, pii_types)
 
         # Platzhalter generieren und Text ersetzen
         mapping = {}
@@ -356,11 +360,14 @@ class PIIRedactor:
         type_counters = {t: 0 for t in PIIType}
 
         for match in matches:
-            type_counters[match.pii_type] += 1
-            placeholder = self._generate_placeholder(
-                match.pii_type,
-                type_counters[match.pii_type]
-            )
+            # Bereits im Eingabetext enthaltene Platzhalter bleiben ungebunden.
+            while True:
+                type_counters[match.pii_type] += 1
+                placeholder = self._generate_placeholder(match.pii_type, type_counters[match.pii_type])
+                if placeholder and placeholder not in text and placeholder not in mapping:
+                    break
+                if placeholder == self._generate_placeholder(match.pii_type, type_counters[match.pii_type] + 1):
+                    raise ValueError("Platzhalterformat erzeugt keine eindeutigen IDs.")
 
             match.placeholder = placeholder
 

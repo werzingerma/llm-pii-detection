@@ -7,14 +7,15 @@ Autor: Student Project
 Version: 1.0.0
 """
 
-import json
 import hashlib
-from datetime import datetime
+import json
+import re
+import uuid
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Any
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
-import uuid
+from typing import Any, Dict, List, Optional
 
 
 class AccessLevel(Enum):
@@ -120,7 +121,7 @@ class AuditLogger:
         self.require_reason = require_reason
         self.max_entries_memory = max_entries_memory
         self.entries: List[AuditEntry] = []
-        self._pii_store: Dict[str, str] = {}  # placeholder -> original (encrypted)
+        self._pii_store: Dict[str, dict] = {}  # Klartext im Speicher, ein Logger pro Dokument
 
     def register_pii(self, placeholder: str, original: str, pii_type: str) -> str:
         """
@@ -134,7 +135,13 @@ class AuditLogger:
         Returns:
             Hash des registrierten Wertes
         """
-        # In Produktion würde hier Verschlüsselung verwendet
+        if not placeholder:
+            raise ValueError("Ein Platzhalter darf nicht leer sein.")
+        existing = self._pii_store.get(placeholder)
+        if existing:
+            if existing["original"] != original or existing["type"] != pii_type:
+                raise ValueError("Platzhalter bereits belegt. Pro Dokument einen Logger verwenden.")
+            return existing["hash"]
         entry_hash = hashlib.sha256(original.encode()).hexdigest()[:16]
         self._pii_store[placeholder] = {
             "original": original,
@@ -187,7 +194,7 @@ class AuditLogger:
             Tuple (demaskierter Wert oder None, AuditEntry)
         """
         # Prüfen ob Begründung erforderlich
-        if self.require_reason and not reason:
+        if self.require_reason and (not reason or not reason.strip()):
             entry = self._create_entry(
                 user=user,
                 action="DEMASK_ATTEMPT",
@@ -228,7 +235,7 @@ class AuditLogger:
                 action="DEMASK_DENIED",
                 pii_type=pii_type,
                 placeholder=placeholder,
-                original_hash=pii_data["hash"],
+                original_hash="",
                 success=False,
                 reason=f"{access_reason}. Angefragte Begründung: {reason}",
                 ip_address=ip_address,
@@ -273,19 +280,23 @@ class AuditLogger:
             Tuple (demaskierter Text, Liste von AuditEntries)
         """
         entries = []
-        result_text = text
+        if not self._pii_store:
+            return text, entries
 
-        for placeholder in self._pii_store.keys():
-            if placeholder in result_text:
-                original, entry = self.demask(
-                    placeholder, user, reason, ip_address, session_id
-                )
+        # Nur Platzhalter im übergebenen Text auflösen. Eingefügte Originale
+        # werden nicht erneut als Platzhalter interpretiert.
+        replacements = {}
+
+        def replace(match):
+            placeholder = match.group()
+            if placeholder not in replacements:
+                original, entry = self.demask(placeholder, user, reason, ip_address, session_id)
                 entries.append(entry)
+                replacements[placeholder] = placeholder if original is None else original
+            return replacements[placeholder]
 
-                if original:
-                    result_text = result_text.replace(placeholder, original)
-
-        return result_text, entries
+        tokens = sorted(self._pii_store, key=len, reverse=True)
+        return re.sub("|".join(map(re.escape, tokens)), replace, text), entries
 
     def _create_entry(
         self,

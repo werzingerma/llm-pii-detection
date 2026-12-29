@@ -237,3 +237,11 @@ pyvenv.cfg
 pip-selfcheck.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python,jupyternotebooks,venv
+
+# Lokale Notebook-Ergebnisse, Audit-Daten und Zuordnungen
+exports/
+*.jsonl
+audit_log_export.json
+compliance_report.json
+redaction_result.json
+notebook_*_*.json
